@@ -1,0 +1,1120 @@
+# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+
+import logging
+import os
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Literal, Optional, Tuple
+
+import numpy
+import torch
+
+from megatron.core.datasets.blended_megatron_dataset_config import (
+    BlendedMegatronDatasetConfig, )
+from megatron.core.datasets.indexed_dataset import IndexedDataset
+from megatron.core.datasets.megatron_dataset import MegatronDataset
+from megatron.core.datasets.object_storage_utils import (
+    ObjectStorageConfig,
+    is_object_storage_path,
+)
+from megatron.core.datasets.utils import Split
+from megatron.core.tokenizers import MegatronTokenizerBase
+from megatron.core.utils import log_single_rank
+
+logger = logging.getLogger(__name__)
+
+_PAD_TOKEN_ID = -1
+
+
+@dataclass
+class GPTDatasetConfig(BlendedMegatronDatasetConfig):
+    """Configuration object for Megatron Core GPT datasets"""
+
+    reset_position_ids: Optional[bool] = None
+    """Option to reset the position IDs in the dataset at an interval"""
+
+    reset_attention_mask: Optional[bool] = None
+    """Option to reset the attention mask from the dataset"""
+
+    eod_mask_loss: Optional[bool] = None
+    """Option to enable the EOD mask loss"""
+
+    create_attention_mask: bool = True
+    """Option to enable the attention masks generation. Can be disabled if attention kernel
+       generates masks by itself.
+    """
+
+    drop_last_partial_validation_sequence: bool = True
+    """Option to drop the last partial validation sequence"""
+
+    add_extra_token_to_sequence: bool = True
+    """Option to draw sequences with one extra token to ensure the sample input tokens and sample
+       output tokens are both of the desired sequence length
+    """
+
+    object_storage_cache_path: Optional[str] = None
+    """Path for caching indices for s3 or msc dataloading."""
+
+    load_complemental_dataset: Optional[List[str]] = None
+    """Key(s) of the complemental dataset(s) to be loaded."""
+
+    document_packing_algorithm: Literal['random', 'ffd', 'bfd'] = 'random'
+    """Algorithm to pack the documents. Currently supports random shuffle
+       and two fewer truncation algorithms (first-fit decreasing and best-fit
+       decreasing).
+    """
+
+    def __post_init__(self) -> None:
+        """Do asserts and set fields post init"""
+        super().__post_init__()
+
+        assert self.tokenizer is not None
+
+        assert self.reset_position_ids is not None
+        assert self.reset_attention_mask is not None
+        assert self.eod_mask_loss is not None
+
+
+def rle_decode_flat(list_of_pairs: List[numpy.ndarray]):
+    """
+    解码存储为 [val1, len1, val2, len2, ...] 的RLE数组
+    """
+    if len(list_of_pairs) == 0:
+        return None
+
+    pairs = numpy.concatenate(list_of_pairs)
+    values = pairs[0::2]  # 偶数位是值
+    lengths = pairs[1::2]  # 奇数位是长度
+    return numpy.repeat(values, lengths)
+
+
+class GPTDataset(MegatronDataset):
+    """The base GPT dataset
+
+    Args:
+        indexed_dataset (IndexedDataset): The IndexedDataset around which to build the GPTDataset
+
+        dataset_path (Optional[str]): The real path on disk to the dataset, for bookkeeping
+
+        indexed_indices (numpy.ndarray): The set of the documents indices to expose (document indices for train, valid, test)
+
+        num_samples (Optional[int]): The number of samples to draw from the indexed dataset. When
+            None, build as many samples as correspond to one epoch.
+
+        index_split (Split): The indexed_indices Split
+
+        config (GPTDatasetConfig): The config
+    """
+
+    def __init__(
+        self,
+        indexed_dataset: IndexedDataset,
+        dataset_path: Optional[str],
+        indexed_indices: numpy.ndarray,
+        num_samples: Optional[int],
+        index_split: Split,
+        config: GPTDatasetConfig,
+    ) -> None:
+        super().__init__(indexed_dataset, dataset_path, indexed_indices,
+                         num_samples, index_split, config)
+
+        self.dataset_loss_mask = self._load_complemental_dataset(
+            dataset_path, "loss_mask", config)
+        self.dataset_dropout_mask = self._load_complemental_dataset(
+            dataset_path, "dropout_mask", config)
+
+        self.masks_and_position_ids_are_cacheable = not any([
+            self.config.reset_position_ids,
+            self.config.reset_attention_mask,
+            self.config.eod_mask_loss,
+        ])
+        self.masks_and_position_ids_are_cached = False
+        self.cached_attention_mask = None
+        self.cached_loss_mask = None
+        self.cached_position_ids = None
+
+        try:
+            self._pad_token_id = self.config.tokenizer.pad
+        except Exception:
+            self._pad_token_id = _PAD_TOKEN_ID
+
+        (self.document_index, self.sample_index,
+         self.shuffle_index) = (self._build_document_sample_shuffle_indices())
+
+    @staticmethod
+    def _load_complemental_dataset(
+            dataset_path: Optional[str], name: str,
+            config: GPTDatasetConfig) -> Optional[IndexedDataset]:
+        if dataset_path is None or config.load_complemental_dataset is None or \
+                name not in config.load_complemental_dataset:
+            return None
+
+        base_name = os.path.basename(dataset_path)
+        if "text" in base_name:
+            base_name = base_name.replace("text", name)
+        elif "input_ids" in base_name:
+            base_name = base_name.replace("input_ids", name)
+        else:
+            log_single_rank(logger, logging.ERROR,
+                            f" > ERROR: Unknown base name: {base_name}")
+            return None
+
+        new_dataset_path = os.path.join(os.path.dirname(dataset_path),
+                                        base_name)
+        new_bin_path = f"{new_dataset_path}.bin"
+        new_idx_path = f"{new_dataset_path}.idx"
+
+        fake_config = type("FakeConfig", (), {})()
+        fake_config.mmap_bin_files = config.mmap_bin_files
+
+        if os.path.exists(new_bin_path) and os.path.exists(new_idx_path):
+            log_single_rank(
+                logger, logging.INFO,
+                f" > Found complemental {name} dataset. Loading from: {new_dataset_path}"
+            )
+            return GPTDataset.build_low_level_dataset(new_dataset_path,
+                                                      fake_config)
+        else:
+            log_single_rank(
+                logger, logging.INFO,
+                f" > INFO: Complemental {name} dataset not found at '{new_dataset_path}'. "
+            )
+            return None
+
+    @staticmethod
+    def numel_low_level_dataset(low_level_dataset: IndexedDataset) -> int:
+        """Abstract method implementation
+
+        For GPT, the underlying IndexedDataset should be split by sequence, as opposed to, say,
+        BERT, which should be split by document
+
+        Args:
+            low_level_dataset (IndexedDataset): The underlying IndexedDataset
+
+        Returns:
+            int: The number of unique elements in the underlying IndexedDataset
+        """
+        return low_level_dataset.sequence_lengths.shape[0]
+
+    @staticmethod
+    def build_low_level_dataset(dataset_path: str,
+                                config: GPTDatasetConfig) -> IndexedDataset:
+        """Abstract method implementation
+
+        Args:
+            dataset_path (str): The real path prefix to the IndexedDataset .bin and .idx files
+
+            config (GPTDatasetConfig): The config
+
+        Returns:
+            IndexedDataset: The underlying IndexedDataset
+        """
+        if is_object_storage_path(dataset_path):
+            assert config.object_storage_cache_path is not None
+            return IndexedDataset(
+                dataset_path,
+                multimodal=False,
+                mmap=config.mmap_bin_files,
+                object_storage_config=ObjectStorageConfig(
+                    path_to_idx_cache=config.object_storage_cache_path),
+            )
+        return IndexedDataset(dataset_path,
+                              multimodal=False,
+                              mmap=config.mmap_bin_files)
+
+    def __len__(self) -> int:
+        """Abstract method implementation
+
+        Returns:
+            int: The length of the dataset
+        """
+        return self.sample_index.shape[0] - 1
+
+    def __getitem__(self, idx: Optional[int]) -> Dict[str, torch.Tensor]:
+        """Abstract method implementation
+
+        Args:
+            idx (Optioal[int]): The index into the dataset
+
+        Returns:
+            Dict[str, torch.Tensor]: The sample information wrapped in a dictionary
+        """
+        if idx is None:
+            # Batch padding sequence so the index does not matter
+            text, _, loss_mask_compl, dropout_mask = self._query_document_sample_shuffle_indices(
+                0)
+        else:
+            text, _, loss_mask_compl, dropout_mask = self._query_document_sample_shuffle_indices(
+                idx)
+
+        text = torch.from_numpy(text).long()
+        if loss_mask_compl is not None:
+            loss_mask_compl = torch.from_numpy(loss_mask_compl).float()
+            assert len(loss_mask_compl) == len(text)
+        if dropout_mask is not None:
+            dropout_mask = torch.from_numpy(dropout_mask).bool()
+            assert len(dropout_mask) == len(text)
+        if self.config.add_extra_token_to_sequence:
+            tokens = text[:-1].contiguous()
+            labels = text[1:].contiguous()
+            if loss_mask_compl is not None:
+                loss_mask_compl = loss_mask_compl[:-1].contiguous()
+            if dropout_mask is not None:
+                dropout_mask = dropout_mask[:-1].contiguous()
+        else:
+            tokens = text
+            labels = torch.roll(text, shifts=-1, dims=0)
+            labels[-1] = self._pad_token_id
+
+        if (not self.masks_and_position_ids_are_cacheable
+                or not self.masks_and_position_ids_are_cached):
+            attention_mask, loss_mask, position_ids = _get_ltor_masks_and_position_ids(
+                tokens,
+                self.config.tokenizer.pad_id,
+                self.config.reset_position_ids,
+                self.config.reset_attention_mask,
+                self.config.eod_mask_loss,
+                self.config.create_attention_mask,
+            )
+            if self.masks_and_position_ids_are_cacheable:
+                self.cached_attention_mask = attention_mask
+                self.cached_loss_mask = loss_mask
+                self.cached_position_ids = position_ids
+                self.masks_and_position_ids_are_cached = True
+        else:
+            attention_mask = self.cached_attention_mask
+            loss_mask = self.cached_loss_mask.clone()
+            position_ids = self.cached_position_ids
+
+        # 3. If a loss_mask_sample was loaded from the file...
+        if loss_mask_compl is not None:
+            # DEBUG: Print loss mask from file before merging
+            import os
+            if os.environ.get('DEBUG_MASKS', '0') == '1':
+                print(f"\n[DEBUG] Loss mask from yulan_loss_mask_document.bin:")
+                print(f"  loss_mask_compl shape: {loss_mask_compl.shape}")
+                print(f"  loss_mask_compl sum: {loss_mask_compl.sum().item():.0f}")
+                print(f"  loss_mask_compl non-zero count: {(loss_mask_compl > 0).sum().item()}")
+                print(f"  loss_mask_compl first 50 values: {loss_mask_compl[:50]}")
+                print(f"  loss_mask (before merge) sum: {loss_mask.sum().item():.0f}")
+
+            loss_mask = torch.logical_and(loss_mask, loss_mask_compl).float()
+
+            if os.environ.get('DEBUG_MASKS', '0') == '1':
+                print(f"  loss_mask (after merge) sum: {loss_mask.sum().item():.0f}")
+                print(f"  loss_mask (after merge) non-zero count: {(loss_mask > 0).sum().item()}")
+
+        # For padded sequences, mask the loss
+        loss_mask[labels == self._pad_token_id] = 0.0
+
+        # For padded sequences, ensure the embedding layer can map the token ID
+        tokens[tokens == self._pad_token_id] = 0
+        labels[labels == self._pad_token_id] = 0
+
+        # Batch padding sequence so we mask the loss
+        if idx is None:
+            loss_mask = torch.zeros_like(loss_mask)
+
+        if self.config.create_attention_mask:
+            result = {
+                "tokens": tokens,
+                "labels": labels,
+                "attention_mask": attention_mask,
+                "loss_mask": loss_mask,
+                "position_ids": position_ids,
+            }
+        else:
+            result = {
+                "tokens": tokens,
+                "labels": labels,
+                "loss_mask": loss_mask,
+                "position_ids": position_ids,
+            }
+        if dropout_mask is not None:
+            result["dropout_mask"] = dropout_mask
+        return result
+
+    @staticmethod
+    def _get_compressed(dataset,
+                        idx: int,
+                        offset: int = 0,
+                        length: Optional[int] = None) -> numpy.ndarray:
+        """Get the compressed loss mask for a given index"""
+        result = dataset.get(idx)
+        if offset > 0 or length is not None:
+            start_length = 0
+            start_idx = 0
+            end_length = None if offset > 0 else 0
+            end_idx = 0
+            add_start = None
+            add_end = None
+            delta_start = False
+            for value, repeat in zip(result[0::2], result[1::2]):
+                # find start point
+                if end_length is None:
+                    if start_length + repeat >= offset:
+                        add_start = [value, start_length + repeat - offset]
+                        end_idx = start_idx
+                        end_length = start_length - offset
+                    start_length += repeat
+                    start_idx += 1
+
+                if length is None and start_length >= offset:  # skip find end point
+                    end_idx = len(result) // 2
+                    break
+
+                # find end point
+                if end_length is not None:
+                    if end_length + repeat > length:
+                        if end_length < 0:
+                            delta_start = True
+                            break
+                        add_end = [value, length - end_length]
+                        break
+                    end_length += repeat
+                    end_idx += 1
+
+            if add_start is None or add_start[1] == 0:
+                add_start = []
+            if delta_start:
+                add_start = [add_start[0], length]
+            if add_end is None or add_end[1] == 0:
+                add_end = []
+
+            result = numpy.concatenate([
+                numpy.array(add_start, dtype=result.dtype),
+                result[start_idx * 2:end_idx * 2],
+                numpy.array(add_end, dtype=result.dtype),
+            ])
+
+        return result
+
+    def _query_document_sample_shuffle_indices(
+        self, idx: int
+    ) -> Tuple[numpy.ndarray, numpy.ndarray, Optional[numpy.ndarray],
+               Optional[numpy.ndarray]]:
+        """Get the text (token ids) and document ids for a given index
+
+        Args:
+            idx (int): The index into the dataset
+
+        Returns:
+            Tuple[numpy.ndarray, numpy.ndarray]: The text ids and document ids
+        """
+        # Do the shuffle mapping
+        idx = self.shuffle_index[idx]
+
+        # Get the beginning and end documents and offsets
+        doc_index_beg, doc_index_beg_offset = self.sample_index[idx]
+        doc_index_end, doc_index_end_offset = self.sample_index[idx + 1]
+
+        document_ids = []
+        sample_parts = []
+        sample_parts_loss_mask = []
+        sample_parts_dropout_mask = []
+
+        # Sample spans a single document
+        if doc_index_beg == doc_index_end and self.document_index[
+                doc_index_beg] != self.pad_document_marker:
+            # Add the document id
+            document_ids.append(self.document_index[doc_index_beg])
+
+            # Add the entire sample
+            args = dict(
+                idx=self.document_index[doc_index_beg],
+                offset=doc_index_beg_offset,
+                length=doc_index_end_offset - doc_index_beg_offset +
+                self.config.add_extra_token_to_sequence,
+            )
+            sample_parts.append(self.dataset.get(**args))
+            if self.dataset_loss_mask is not None:
+                sample_parts_loss_mask.append(
+                    self._get_compressed(self.dataset_loss_mask, **args))
+            if self.dataset_dropout_mask is not None:
+                sample_parts_dropout_mask.append(
+                    self._get_compressed(self.dataset_dropout_mask, **args))
+
+        # Sample spans multiple documents
+        elif doc_index_beg < doc_index_end:
+            for i in range(doc_index_beg, doc_index_end + 1):
+                if self.document_index[i] == self.pad_document_marker:
+                    continue
+
+                # Add the document id
+                document_ids.append(self.document_index[i])
+
+                # Add the sample part
+                offset = 0 if i > doc_index_beg else doc_index_beg_offset
+                length = (None if i < doc_index_end else doc_index_end_offset +
+                          self.config.add_extra_token_to_sequence)
+                args = dict(idx=self.document_index[i],
+                            offset=offset,
+                            length=length)
+                sample_parts.append(self.dataset.get(**args))
+                if self.dataset_loss_mask is not None:
+                    sample_parts_loss_mask.append(
+                        self._get_compressed(self.dataset_loss_mask, **args))
+                if self.dataset_dropout_mask is not None:
+                    sample_parts_dropout_mask.append(
+                        self._get_compressed(self.dataset_dropout_mask,
+                                             **args))
+
+        assert len(document_ids) == len(
+            sample_parts
+        ), f"len(document_ids) ({len(document_ids)}) != len(sample_parts) ({len(sample_parts)})"
+        if self.dataset_loss_mask is not None and len(
+                sample_parts_loss_mask) != len(document_ids):
+            raise ValueError(
+                f"len(document_ids) ({len(document_ids)}) != len(sample_parts_loss_mask) ({len(sample_parts_loss_mask)})"
+            )
+        if self.dataset_dropout_mask is not None and len(
+                sample_parts_dropout_mask) != len(document_ids):
+            raise ValueError(
+                f"len(document_ids) ({len(document_ids)}) != len(sample_parts_dropout_mask) ({len(sample_parts_dropout_mask)})"
+            )
+
+        length = sum(map(len, sample_parts))
+
+        # Pad the sample if necessary
+        padding_length = self.config.sequence_length + self.config.add_extra_token_to_sequence - length
+        if padding_length > 0:
+            sample_parts.append([self._pad_token_id] * padding_length)
+            if self.dataset_loss_mask is not None:
+                sample_parts_loss_mask.append([0, padding_length])
+            if self.dataset_dropout_mask is not None:
+                sample_parts_dropout_mask.append([0, padding_length])
+
+        return (
+            numpy.concatenate(sample_parts, dtype=numpy.int64),
+            numpy.array(document_ids, dtype=numpy.int64),
+            rle_decode_flat(sample_parts_loss_mask),
+            rle_decode_flat(sample_parts_dropout_mask),
+        )
+
+    def _build_document_sample_shuffle_indices(
+        self, ) -> Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+        """Build the document index, the sample index, and the shuffle index
+
+        The document index:
+            -- 1-D
+            -- An ordered array of document ids
+
+        The sample index:
+            -- 2-D
+            -- The document indices and offsets which mark the start of every sample
+
+        The shuffle index:
+            -- 1-D
+            -- A random permutation of index range of the sample index
+
+        Returns:
+            Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]: The document index, the sample
+            index, and the shuffle index
+        """
+        path_to_cache = self.config.path_to_cache
+        if path_to_cache is None and not self.config.mock:
+            path_to_cache = os.path.join(self.dataset.path_prefix, "cache",
+                                         f"{type(self).__name__}_indices")
+
+        if path_to_cache:
+            base = f"{self.unique_description_hash}-{type(self).__name__}-{self.index_split.name}"
+            get_path_to = lambda affix: os.path.join(path_to_cache,
+                                                     f"{base}-{affix}")
+            path_to_description = get_path_to("description.txt")
+            path_to_document_index = get_path_to("document_index.npy")
+            path_to_sample_index = get_path_to("sample_index.npy")
+            path_to_shuffle_index = get_path_to("shuffle_index.npy")
+            cache_hit = all(
+                map(
+                    os.path.isfile,
+                    [
+                        path_to_description,
+                        path_to_document_index,
+                        path_to_sample_index,
+                        path_to_shuffle_index,
+                    ],
+                ))
+        else:
+            cache_hit = False
+
+        if not path_to_cache or (not cache_hit and
+                                 (not torch.distributed.is_initialized()
+                                  or torch.distributed.get_rank() == 0)):
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f"Build and save the {type(self).__name__} {self.index_split.name} indices",
+            )
+            t_beg = time.time()
+
+            sequence_length = self.config.sequence_length
+            num_tokens_per_epoch = self._get_num_tokens_per_epoch()
+            num_epochs = self._get_num_epochs(num_tokens_per_epoch)
+
+            if num_epochs == 1:
+                separate_final_epoch = False
+            else:
+                # Get the number of samples for the last epoch
+                num_samples_sans_final_epoch = (
+                    (num_epochs - 1) * num_tokens_per_epoch -
+                    self.config.add_extra_token_to_sequence) // sequence_length
+                num_samples_from_final_epoch = self.num_samples - num_samples_sans_final_epoch
+                num_samples_per_epoch = (
+                    num_tokens_per_epoch -
+                    self.config.add_extra_token_to_sequence) // sequence_length
+
+                # num_samples_from_final_epoch should be non-negative
+                assert num_samples_from_final_epoch >= 0
+
+                # num_samples_from_final_epoch should not exceed max value
+                assert num_samples_from_final_epoch <= num_samples_per_epoch + 1
+
+                # Separate the final epoch if it falls below the threshold
+                threshold = 0.80
+                separate_final_epoch = num_samples_from_final_epoch < int(
+                    threshold * num_samples_per_epoch)
+
+                log_single_rank(
+                    logger,
+                    logging.DEBUG,
+                    f"> num_samples_from_final_epoch: {num_samples_from_final_epoch}",
+                )
+                log_single_rank(logger, logging.DEBUG,
+                                f"> threshold: {threshold}")
+                log_single_rank(
+                    logger, logging.DEBUG,
+                    f"> num_samples_per_epoch: {num_samples_per_epoch}")
+
+            log_single_rank(logger, logging.DEBUG,
+                            f"> separate_final_epoch: {separate_final_epoch}")
+
+            numpy_random_state = numpy.random.RandomState(
+                self.config.random_seed)
+
+            if self.config.document_packing_algorithm in ['ffd', 'bfd']:
+                # A hack: add a new dummy document as padding document
+                self.pad_document_marker = len(self.dataset.sequence_lengths)
+            else:
+                self.pad_document_marker = None
+
+            # Build the document index
+            # We do not need the modified dataset.sequence_lengths in _build_document_index
+            # because we have handled it in helpers_cpp.pack_documents
+            document_index = _build_document_index(
+                documents=self.indices,
+                num_epochs=num_epochs,
+                numpy_random_state=numpy_random_state,
+                separate_final_epoch=separate_final_epoch,
+                algorithm=self.config.document_packing_algorithm,
+                sequence_lengths=self.dataset.sequence_lengths,
+                seq_length=sequence_length,
+                pad_document_marker=self.pad_document_marker,
+            )
+
+            # Build the sample index
+            from megatron.core.datasets import helpers
+
+            if self.index_split == Split.valid:
+                drop_last_partial_sequence = self.config.drop_last_partial_validation_sequence
+            else:
+                drop_last_partial_sequence = True
+
+            assert document_index.dtype == numpy.int32
+            assert self.dataset.sequence_lengths.dtype == numpy.int32
+            if self.config.document_packing_algorithm in ['ffd', 'bfd']:
+                # The padding document is added to the end of the sequence_lengths.
+                # The added document will only be used for build_sample_idx and
+                #
+                sequence_lengths_for_cpp = self.dataset.sequence_lengths.copy()
+                sequence_lengths_for_cpp = numpy.append(
+                    sequence_lengths_for_cpp, [1])
+            elif len(document_index) * 2 > len(self.dataset.sequence_lengths):
+                # If "access density" of sequence_lengths is high, force load the mmap-ed array
+                # into memory by making a copy.
+                #
+                # System performance benefits come from two aspects:
+                #   1. We sequentially pre-load the whole file, most of which we expect to read
+                #   2. The GIL is held when entering the c++ program, improving the speed of which
+                #      improves parallelism
+                sequence_lengths_for_cpp = self.dataset.sequence_lengths.copy()
+            else:
+                sequence_lengths_for_cpp = self.dataset.sequence_lengths
+
+            sample_index = helpers.build_sample_idx(
+                sequence_lengths_for_cpp,
+                document_index,
+                sequence_length,
+                num_epochs,
+                num_tokens_per_epoch,
+                drop_last_partial_sequence,
+                self.config.add_extra_token_to_sequence,
+            )
+
+            # Build the shuffle index
+            if separate_final_epoch:
+                shuffle_index = _build_shuffle_index(
+                    num_samples_sans_final_epoch, sample_index.shape[0] - 1,
+                    numpy_random_state)
+            else:
+                shuffle_index = _build_shuffle_index(sample_index.shape[0] - 1,
+                                                     sample_index.shape[0] - 1,
+                                                     numpy_random_state)
+
+            if path_to_cache:
+                os.makedirs(path_to_cache, exist_ok=True)
+                # Write the description
+                with open(path_to_description, "wt") as writer:
+                    writer.write(self.unique_description)
+                numpy.save(path_to_document_index,
+                           document_index,
+                           allow_pickle=True)
+                numpy.save(path_to_sample_index,
+                           sample_index,
+                           allow_pickle=True)
+                numpy.save(path_to_shuffle_index,
+                           shuffle_index,
+                           allow_pickle=True)
+            else:
+                log_single_rank(
+                    logger,
+                    logging.WARNING,
+                    f"Unable to save {type(self).__name__} indexes because path_to_cache is None",
+                )
+
+            t_end = time.time()
+            log_single_rank(logger, logging.DEBUG,
+                            f"\t> time elapsed: {t_end - t_beg:4f} seconds")
+
+            log_single_rank(
+                logger, logging.INFO,
+                f"> total number of samples: {sample_index.shape[0] - 1}")
+            log_single_rank(logger, logging.INFO,
+                            f"> total number of epochs: {num_epochs}")
+
+            return document_index, sample_index, shuffle_index
+
+        log_single_rank(
+            logger, logging.INFO,
+            f"Load the {type(self).__name__} {self.index_split.name} indices")
+
+        log_single_rank(
+            logger,
+            logging.INFO,
+            f"\tLoad the document index from {os.path.basename(path_to_document_index)}",
+        )
+        t_beg = time.time()
+        document_index = numpy.load(path_to_document_index,
+                                    allow_pickle=True,
+                                    mmap_mode="r")
+        t_end = time.time()
+        log_single_rank(logger, logging.DEBUG,
+                        f"\t> time elapsed: {t_end - t_beg:4f} seconds")
+
+        log_single_rank(
+            logger,
+            logging.INFO,
+            f"\tLoad the sample index from {os.path.basename(path_to_sample_index)}",
+        )
+        t_beg = time.time()
+        sample_index = numpy.load(path_to_sample_index,
+                                  allow_pickle=True,
+                                  mmap_mode="r")
+        t_end = time.time()
+        log_single_rank(logger, logging.DEBUG,
+                        f"\t> time elapsed: {t_end - t_beg:4f} seconds")
+
+        log_single_rank(
+            logger,
+            logging.INFO,
+            f"\tLoad the shuffle index from {os.path.basename(path_to_shuffle_index)}",
+        )
+        t_beg = time.time()
+        shuffle_index = numpy.load(path_to_shuffle_index,
+                                   allow_pickle=True,
+                                   mmap_mode="r")
+        t_end = time.time()
+        log_single_rank(logger, logging.DEBUG,
+                        f"\t> time elapsed: {t_end - t_beg:4f} seconds")
+
+        log_single_rank(
+            logger, logging.INFO,
+            f"> total number of samples: {sample_index.shape[0] - 1}")
+
+        # Initialize pad_document_marker for cached indices
+        if self.config.document_packing_algorithm in ['ffd', 'bfd']:
+            self.pad_document_marker = len(self.dataset.sequence_lengths)
+        else:
+            self.pad_document_marker = None
+
+        return document_index, sample_index, shuffle_index
+
+    def _get_num_tokens_per_epoch(self) -> int:
+        """Calculate the number of tokens in a single epoch (excluding the padding document)
+
+        Returns:
+            int: The number of tokens in a single epoch
+        """
+        return int(numpy.sum(self.dataset.sequence_lengths[self.indices]))
+
+    def _get_num_epochs(self, num_tokens_per_epoch: int) -> int:
+        """Calculate the number of epochs
+
+        Args:
+            num_tokens_per_epoch (int): The number of tokens in a single epoch
+
+        Returns:
+            int: The number of epochs
+        """
+        num_epochs = 1
+        num_tokens = num_tokens_per_epoch
+        if self.num_samples is None:
+            return num_epochs
+        else:
+            # Support for ffd packing algorithm in sample-based training
+            num_tokens_requested = (self.num_samples *
+                                    self.config.sequence_length
+                                    ) + self.config.add_extra_token_to_sequence
+            while num_tokens < num_tokens_requested:
+                num_epochs += 1
+                num_tokens += num_tokens_per_epoch
+        return num_epochs
+
+
+def _build_document_index(
+    documents: numpy.ndarray,
+    num_epochs: int,
+    numpy_random_state: numpy.random.RandomState,
+    separate_final_epoch: bool,
+    algorithm: Literal['random', 'ffd', 'bfd'] = 'random',
+    sequence_lengths: Optional[numpy.ndarray] = None,
+    seq_length: Optional[int] = None,
+    pad_document_marker: Optional[int] = None,
+) -> numpy.ndarray:
+    """Build an array with length = num epochs * num documents
+
+    Args:
+        documents (numpy.ndarray): the subset of exposed document indices
+
+        num_epochs (int): The number of epochs
+
+        numpy_random_state (numpy.random.RandomState): The NumPy random state
+
+        separate_final_epoch (bool): Whether to exclude the last epoch from the global shuffle
+
+        algorithm (str): Packing algorithm
+
+        sequence_lengths (numpy.ndarray): Sequence lengths of all documents
+
+        seq_length (int): Sequence length in a single sample
+
+        pad_document_marker (int): Document idx for padding
+
+    Returns:
+        numpy.ndarray: The document index
+    """
+
+    if not separate_final_epoch or num_epochs == 1:
+        document_index = numpy.mgrid[0:num_epochs, 0:len(documents)][1]
+        document_index[:] = documents
+        document_index = document_index.reshape(-1)
+        document_index = document_index.astype(numpy.int32)
+        if algorithm == 'random':
+            numpy_random_state.shuffle(document_index)
+        elif algorithm in ['ffd', 'bfd']:
+            from megatron.core.datasets import helpers_cpp
+
+            numpy_random_state.shuffle(document_index)
+            document_index = helpers_cpp.pack_documents(
+                document_index=document_index,
+                sequence_lengths=sequence_lengths,
+                seq_length=seq_length,
+                mode=algorithm,
+                pad_marker=pad_document_marker,
+            )
+        else:
+            raise ValueError(f"Invalid algorithm: {algorithm}")
+
+        return document_index
+
+    doc_idx_first = _build_document_index(documents, num_epochs - 1,
+                                          numpy_random_state, False, algorithm,
+                                          sequence_lengths, seq_length,
+                                          pad_document_marker)
+    doc_idx_last = _build_document_index(documents, 1, numpy_random_state,
+                                         False, algorithm, sequence_lengths,
+                                         seq_length, pad_document_marker)
+    return numpy.concatenate((doc_idx_first, doc_idx_last))
+
+
+def _build_shuffle_index(
+        num_samples: int, total_size: int,
+        numpy_random_state: numpy.random.RandomState) -> numpy.ndarray:
+    """Build the range [0, size) and shuffle
+
+    Args:
+        num_samples (int): The size of the first shuffle range [0, num_samples)
+
+        total_size (int): The size of the entire index. If larger than 'num_samples', it defines
+            the second shuffle range [num_samples, total_size)
+
+        numpy_random_state (numpy.random.RandomState): The NumPy random state
+
+    Returns:
+        numpy.ndarray: The shuffle index
+    """
+
+    dtype_ = numpy.uint32
+    if total_size >= (numpy.iinfo(numpy.uint32).max - 1):
+        dtype_ = numpy.int64
+
+    shuffle_idx_first = numpy.arange(start=0,
+                                     stop=num_samples,
+                                     step=1,
+                                     dtype=dtype_)
+    numpy_random_state.shuffle(shuffle_idx_first)
+    if num_samples == total_size:
+        return shuffle_idx_first
+
+    shuffle_idx_last = numpy.arange(start=num_samples,
+                                    stop=total_size,
+                                    step=1,
+                                    dtype=dtype_)
+    numpy_random_state.shuffle(shuffle_idx_last)
+
+    return numpy.concatenate((shuffle_idx_first, shuffle_idx_last))
+
+
+def _get_ltor_masks_and_position_ids(
+    data: torch.Tensor,
+    eod_token: int,
+    reset_position_ids: bool,
+    reset_attention_mask: bool,
+    eod_mask_loss: bool,
+    create_attention_mask: bool,
+):
+    """Build masks and position id for left to right model.
+
+    Args:
+        data (torch.Tensor): The data tenor that holds the tokens from the dataset
+
+        eod_token (int): ID of the token to that is considered the EOD
+
+        reset_position_ids (bool): Switch to reset the document position ID's
+
+        reset_attention_mask (bool): Switch to reset the attention mask
+
+        eod_mask_loss (bool): Switch to enable the EOD mask loss
+
+        create_attention_mask (bool): Switch to enable the attention masks generation. Can be
+            disabled if attention kernel generates masks by itself.
+
+    Returns:
+        torch.Tensor: Attention mask needed to be used for Attention
+
+        torch.Tensor: The mask used for loss value during training
+
+        torch.Tensor: The position ID's of the token
+    """
+    seq_length = data.numel()
+
+    if create_attention_mask:
+        attention_mask = torch.tril(
+            torch.ones((seq_length, seq_length),
+                       device=data.device)).unsqueeze(0)
+    else:
+        attention_mask = None
+
+    # Loss mask.
+    loss_mask = torch.ones(seq_length, dtype=torch.float, device=data.device)
+    if eod_mask_loss:
+        loss_mask[data == eod_token] = 0.0
+
+    # Position ids.
+    position_ids = torch.arange(seq_length,
+                                dtype=torch.long,
+                                device=data.device)
+    # We need to clone as the ids will be modifed based on batch index.
+    if reset_position_ids:
+        position_ids = position_ids.clone()
+
+    # DEBUG: Record state before reset
+    eod_count = (data == eod_token).sum().item()
+    loss_mask_before = loss_mask.sum().item() if eod_mask_loss else seq_length
+    position_ids_before = position_ids.clone() if reset_position_ids else None
+    attention_mask_before = attention_mask.clone(
+    ) if reset_attention_mask and attention_mask is not None else None
+
+    if reset_position_ids or reset_attention_mask:
+        # Find indices where EOD token is.
+        eod_index = position_ids[data == eod_token]
+        # Detach indices from positions if going to modify positions.
+        if reset_position_ids:
+            eod_index = eod_index.clone()
+
+        # Loop through EOD indices:
+        prev_index = 0
+        for j in range(eod_index.numel()):
+            i = eod_index[j]
+            # Mask attention loss.
+            if reset_attention_mask and attention_mask is not None:
+                attention_mask[0, (i + 1):, :(i + 1)] = 0
+            # Reset positions.
+            if reset_position_ids:
+                position_ids[(i + 1):] -= i + 1 - prev_index
+                prev_index = i + 1
+
+    if attention_mask is not None:
+        # Convert attention mask to binary:
+        attention_mask = attention_mask < 0.5
+
+    # DEBUG: Print detailed information
+    import os
+    if os.environ.get('DEBUG_MASKS', '0') == '1':
+        print(f"\n[DEBUG] _get_ltor_masks_and_position_ids:")
+        print(f"  seq_length: {seq_length}")
+        print(f"  eod_token: {eod_token}, eod_count: {eod_count}")
+        print(f"  reset_position_ids: {reset_position_ids}")
+        print(f"  reset_attention_mask: {reset_attention_mask}")
+        print(f"  eod_mask_loss: {eod_mask_loss}")
+
+        if eod_mask_loss:
+            loss_mask_after = loss_mask.sum().item()
+            masked_tokens = (loss_mask == 0).sum().item()
+            print(
+                f"  Loss mask - Before: {loss_mask_before:.0f}, After: {loss_mask_after:.0f}, "
+                f"Masked tokens: {masked_tokens}")
+
+        if reset_position_ids and position_ids_before is not None:
+            pos_changed = (position_ids != position_ids_before).sum().item()
+            print(f"  Position IDs - Changed positions: {pos_changed}")
+
+
+    return attention_mask, loss_mask, position_ids
+
+
+class MockGPTLowLevelDataset:
+    """The mock GPT low level dataset
+
+    This class is meant to generate tokenized data in the classic "Megatron-LM" GPT style. Notably,
+    we add the end of document token to each element indexed in __getitem__
+
+    Args:
+        tokenizer (MegatronTokenizerBase): The tokenizer the special token information of which
+        we use to augment the mock data.
+    """
+
+    seed: int = 0
+    """The hard-coded random seed to use to set the NumPy RNG"""
+
+    size: int = 100000
+    """The hard-coded number of samples to generate"""
+
+    max_sequence_length: int = 4096
+    """The hard-coded max sequence length to generate"""
+
+    def __init__(self, tokenizer: MegatronTokenizerBase) -> None:
+        self.tokenizer = tokenizer
+        rng = numpy.random.default_rng(seed=self.seed)
+        self.sequence_lengths = rng.integers(low=1,
+                                             high=self.max_sequence_length,
+                                             size=self.size,
+                                             dtype=numpy.int32)
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, idx: int) -> numpy.number:
+        length = self.sequence_lengths[idx]
+        sample = numpy.int64(
+            numpy.concatenate(
+                [numpy.arange(length - 1) + 1, [self.tokenizer.eod]]))
+        return sample
+
+    def get(self,
+            idx: int,
+            offset: int = 0,
+            length: Optional[int] = None) -> numpy.ndarray:
+        """This function is n abstraction over __getitem__ with support for slicing
+
+        Args:
+            idx (int): The index into the dataset
+
+            offset (int): The integer token offset in the sequence
+
+            length (Optional[int]): The number of tokens to grab from the sequence
+
+        Returns:
+            numpy.ndarray: The sequence tokens at the index
+        """
+        if length is None:
+            length = self.sequence_lengths[idx] - offset
+        return self[idx][offset:offset + length]
+
+
+class MockGPTDataset(GPTDataset):
+    """The mock GPT dataset
+
+    Args:
+        indexed_dataset (MockGPTLowLevelDataset): The MockGPTLowLevelDataset around which to build
+            the MockGPTDataset
+
+        dataset_path (Optional[str]): This argument is of no consequence for the MockGPTDataset
+
+        indices (numpy.ndarray): The set of the dataset indices to expose
+
+        num_samples (int): The number of samples to draw from the dataset
+
+        index_split (Split): The indices Split
+
+        config (GPTDatasetConfig): The config
+    """
+
+    def __init__(
+        self,
+        dataset: MockGPTLowLevelDataset,
+        dataset_path: Optional[str],
+        indices: numpy.ndarray,
+        num_samples: int,
+        index_split: Split,
+        config: GPTDatasetConfig,
+    ) -> None:
+        assert config.mock
+
+        super().__init__(
+            dataset,  # type: ignore[arg-type]
+            dataset_path,
+            indices,
+            num_samples,
+            index_split,
+            config,
+        )
+
+    @staticmethod
+    def numel_low_level_dataset(
+            low_level_dataset: MockGPTLowLevelDataset) -> int:
+        """Abstract method implementation
+
+        Args:
+            low_level_dataset (MockGPTLowLevelDataset): The underlying MockGPTLowLevelDataset
+
+        Returns:
+            int: The number of unique elements in the underlying MockGPTLowLevelDataset
+        """
+        return len(low_level_dataset)
+
+    @staticmethod
+    def build_low_level_dataset(  # type: ignore[override]
+            dataset_path: Optional[str],
+            config: GPTDatasetConfig) -> MockGPTLowLevelDataset:
+        """Abstract method implementation
+
+        Args:
+            dataset_path (Optional[str]): This argument is of no consequence for the
+                MockGPTLowLevelDataset
+
+            config (GPTDatasetConfig): The config
+
+        Returns:
+            MockGPTLowLevelDataset: The underlying MockGPTLowLevelDataset
+        """
+        return MockGPTLowLevelDataset(config.tokenizer)
